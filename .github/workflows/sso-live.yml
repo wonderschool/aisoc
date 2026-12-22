@@ -383,7 +383,7 @@ jobs:
           POSTGRES_PASSWORD: sso_ci_owner_only
         ports: ['5432:5432']
         options: >-
-          --health-cmd 'pg_isready -U aisoc -d aisoc'
+          --health-cmd "pg_isready -U aisoc -d aisoc"
           --health-interval 5s --health-timeout 5s --health-retries 20
       redis:
         image: redis@sha256:19f8c410eb398a34e767a57c9fd37cb9fb6e8c7b34439db8e8b856d861c10669
