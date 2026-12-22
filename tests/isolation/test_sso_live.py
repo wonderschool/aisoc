@@ -847,8 +847,10 @@ class TestSsoOperatorConfiguration:
 
         import sqlalchemy
         from app.core.rbac_catalog import seed_tenant_catalog, sync_user_catalog_role
+        from app.scripts.bootstrap_admin import _ensure_tenant
 
-        tenant_id = await _tenant(db)
+        await db.rollback()
+        tenant_id = (await _ensure_tenant(db)).id
         user_id = uuid.uuid4()
         email = f"operator-{user_id.hex}@example.com"
         await db.execute(sqlalchemy.text("SELECT set_config('app.current_tenant_id', :t, FALSE)"), {"t": str(tenant_id)})

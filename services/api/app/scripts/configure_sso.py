@@ -22,6 +22,7 @@ from app.auth.sso_provisioning import ASSIGNABLE_ROLES
 from app.db.database import AsyncSessionLocal
 from app.db.rls import set_rls_context
 from app.models.tenant import User
+from app.scripts.bootstrap_admin import _ensure_tenant
 from app.services.audit import emit_audit
 
 _FIELDS = (
@@ -56,7 +57,11 @@ def load_config(path: Path) -> SsoConnectionIn:
 async def configure(body: SsoConnectionIn, admin_email: str) -> bool:
     desired = {key: getattr(body, key) for key in _FIELDS}
     async with AsyncSessionLocal() as db:
-        admin = (await db.execute(select(User).where(func.lower(User.email) == admin_email.strip().lower()))).scalar_one_or_none()
+        tenant = await _ensure_tenant(db)
+        await set_rls_context(db, tenant.id)
+        admin = (
+            await db.execute(select(User).where(User.tenant_id == tenant.id, func.lower(User.email) == admin_email.strip().lower()))
+        ).scalar_one_or_none()
         if admin is None or not admin.is_active or admin.role not in {"admin", "platform_admin"} or admin.tenant_id == DEMO_TENANT_ID:
             raise ValueError("an active administrator in a non-demo tenant is required")
         tenant_id = admin.tenant_id
@@ -64,11 +69,13 @@ async def configure(body: SsoConnectionIn, admin_email: str) -> bool:
         existing = (
             (
                 await db.execute(
-                    text(
-                        "SELECT id, "
-                        + ", ".join(_FIELDS)
-                        + " FROM aisoc_sso_connections WHERE tenant_id = :t AND provider = :p AND issuer = :i"
-                    ),
+                    text("""
+                        SELECT id, provider, issuer, display_name, enabled,
+                               group_role_mapping, default_role, allowed_email_domains,
+                               jit_provisioning, group_role_mode, login_label
+                        FROM aisoc_sso_connections
+                        WHERE tenant_id = :t AND provider = :p AND issuer = :i
+                    """),
                     {"t": tenant_id, "p": body.provider, "i": body.issuer},
                 )
             )
@@ -82,21 +89,27 @@ async def configure(body: SsoConnectionIn, admin_email: str) -> bool:
             return False
         connection_id = existing["id"] if existing is not None else uuid.uuid4()
         params = {**desired, "id": connection_id, "t": tenant_id, "group_role_mapping": json.dumps(body.group_role_mapping)}
-        placeholders = {key: "CAST(:group_role_mapping AS jsonb)" if key == "group_role_mapping" else ":" + key for key in _FIELDS}
         if existing is None:
-            statement = (
-                "INSERT INTO aisoc_sso_connections (id, tenant_id, "
-                + ", ".join(_FIELDS)
-                + ") VALUES (:id, :t, "
-                + ", ".join(placeholders.values())
-                + ")"
-            )
+            statement = """
+                INSERT INTO aisoc_sso_connections
+                    (id, tenant_id, provider, issuer, display_name, enabled,
+                     group_role_mapping, default_role, allowed_email_domains,
+                     jit_provisioning, group_role_mode, login_label)
+                VALUES (:id, :t, :provider, :issuer, :display_name, :enabled,
+                        CAST(:group_role_mapping AS jsonb), :default_role,
+                        :allowed_email_domains, :jit_provisioning,
+                        :group_role_mode, :login_label)
+            """
         else:
-            statement = (
-                "UPDATE aisoc_sso_connections SET "
-                + ", ".join(key + " = " + value for key, value in placeholders.items())
-                + ", updated_at = now() WHERE id = :id AND tenant_id = :t"
-            )
+            statement = """
+                UPDATE aisoc_sso_connections
+                SET provider = :provider, issuer = :issuer, display_name = :display_name,
+                    enabled = :enabled, group_role_mapping = CAST(:group_role_mapping AS jsonb),
+                    default_role = :default_role, allowed_email_domains = :allowed_email_domains,
+                    jit_provisioning = :jit_provisioning, group_role_mode = :group_role_mode,
+                    login_label = :login_label, updated_at = now()
+                WHERE id = :id AND tenant_id = :t
+            """
         await db.execute(text(statement), params)
         await emit_audit(
             db=db,

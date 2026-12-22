@@ -1,14 +1,7 @@
 # The upstream release remains the dependency and migration baseline.
-FROM ghcr.io/beenuar/aisoc-core-api@sha256:72165c71f4f26b032a42cf5dc2b644867fce6b0f7bb906615878932376c5cfb9 AS patched
+FROM ghcr.io/beenuar/aisoc-core-api@sha256:72165c71f4f26b032a42cf5dc2b644867fce6b0f7bb906615878932376c5cfb9 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/wonderschool/aisoc" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY app/auth/sso_provisioning.py /app/app/auth/sso_provisioning.py
 COPY app/scripts/configure_sso.py /app/app/scripts/configure_sso.py
 
-# Generated from poetry.lock by scripts/service_requirements.py before building.
-FROM patched AS test
-COPY requirements-dev.txt /tmp/requirements-dev.txt
-RUN python -m pip install --no-cache-dir -r /tmp/requirements-dev.txt
-
-# Publishing the default/explicit runtime target never includes test dependencies.
-FROM patched AS runtime
