@@ -119,6 +119,14 @@ jobs:
       # Measured on the fix commit: two tests fail,
       # `test_login_redirects_to_the_sso_url_in_the_connection_metadata`
       # and `test_an_assertion_signed_by_the_connections_key_signs_someone_in`.
+      - name: SSO and administrator regression checks
+        working-directory: services/api
+        env:
+          DATABASE_URL: ${{ env.SSO_DSN }}
+        run: >-
+          python -m pytest tests/test_sso_provisioning.py tests/test_sso_enterprise_policy.py
+          tests/test_sso_mints_no_stub_identity.py tests/test_bootstrap_admin_keeps_access_after_sso.py -q --tb=short
+
       - name: The suite fails when SAML trust goes back to the environment
         working-directory: services/api
         env:
@@ -363,3 +371,40 @@ jobs:
       - name: Keycloak log on failure
         if: failure()
         run: docker logs keycloak | tail -80
+
+  oidc-and-image:
+    name: Publish maintained API from main after SSO checks
+    if: github.repository == 'wonderschool/aisoc' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [sso-live, keycloak-oidc, keycloak-saml]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: wonderschool-api-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+      - name: Registry authentication
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: services/api
+          file: services/api/Dockerfile.wonderschool
+          target: runtime
+          push: true
+          tags: |
+            ghcr.io/wonderschool/aisoc-core-api:sha-${{ github.sha }}
+            ghcr.io/wonderschool/aisoc-core-api:main
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=wonderschool-api

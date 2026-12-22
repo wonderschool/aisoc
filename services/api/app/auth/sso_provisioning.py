@@ -354,9 +354,11 @@ async def provision_user(
             provider=provider,
         )
 
-        # The role is refreshed from the IdP on every sign-in, so removing
-        # someone from a group takes effect at their next login rather than
-        # requiring a second manual step.
+        # Linking an existing account is not its initial role assignment.
+        # Preserve the administrator-managed role unless the connection
+        # explicitly makes the identity provider authoritative.
+        if group_role_mode != "authoritative":
+            role = str(existing["role"])
         if existing["role"] != role:
             await db.execute(
                 text("UPDATE users SET role = :r, updated_at = :now WHERE id = :id").bindparams(

@@ -741,6 +741,74 @@ class TestOidcCompletesASignIn:
         assert me.json()["tenant_id"] == str(connection["tenant_id"])
         assert me.json()["role"] == "infosec"
 
+    @pytest.mark.parametrize(
+        ("existing_role", "group_role_mode", "mapped_role", "expected_role"),
+        [
+            ("admin", "first_login_only", "viewer", "admin"),
+            ("infosec", "first_login_only", "viewer", "infosec"),
+            ("viewer", "first_login_only", "infosec", "viewer"),
+            ("infosec", "authoritative", "viewer", "viewer"),
+            ("viewer", "authoritative", "infosec", "infosec"),
+        ],
+    )
+    async def test_first_sso_preserves_existing_roles_unless_authoritative(
+        self, app_client, db, oidc, existing_role: str, group_role_mode: str, mapped_role: str, expected_role: str
+    ) -> None:  # noqa: ANN001
+        """Linking a verified identity respects the connection's role policy."""
+        import httpx
+        import sqlalchemy
+        from app.core.rbac_catalog import seed_tenant_catalog, sync_user_catalog_role
+
+        oidc.groups = ["soc-analysts"]
+        connection = await _oidc_connection(db, issuer=oidc.issuer, mapping=json.dumps({"soc-analysts": mapped_role}))
+        tenant_id = connection["tenant_id"]
+        user_id = uuid.uuid4()
+        await db.execute(sqlalchemy.text("SELECT set_config('app.current_tenant_id', :t, FALSE)"), {"t": str(tenant_id)})
+        await db.execute(
+            sqlalchemy.text("UPDATE aisoc_sso_connections SET group_role_mode = :mode WHERE id = :id AND tenant_id = :t"),
+            {"mode": group_role_mode, "id": connection["id"], "t": tenant_id},
+        )
+        await db.execute(
+            sqlalchemy.text(
+                "INSERT INTO users (id, tenant_id, email, username, role, is_active, hashed_password) "
+                "VALUES (:u, :t, :e, :n, :r, TRUE, '!existing-fixture-no-password')"
+            ),
+            {"u": user_id, "t": tenant_id, "e": oidc.email, "n": f"existing-{user_id.hex}", "r": existing_role},
+        )
+        await seed_tenant_catalog(db, tenant_id)
+        await sync_user_catalog_role(db, tenant_id=tenant_id, user_id=user_id, role_name=existing_role)
+        await db.commit()
+
+        start = await app_client.get("/auth/oidc/login", params={"redirect": "/alerts"}, follow_redirects=False)
+        assert start.status_code in (302, 307), start.text
+        async with httpx.AsyncClient(follow_redirects=False) as browser:
+            bounced = await browser.get(start.headers["location"])
+        returned = parse_qs(urlsplit(bounced.headers["location"]).query)
+        callback = await app_client.get(
+            "/auth/oidc/callback",
+            params={"code": returned["code"][0], "state": returned["state"][0]},
+            follow_redirects=False,
+        )
+        assert callback.status_code in (302, 307), callback.text
+
+        await db.rollback()
+        await db.execute(sqlalchemy.text("SELECT set_config('app.current_tenant_id', :t, FALSE)"), {"t": str(tenant_id)})
+        role = await db.scalar(sqlalchemy.text("SELECT role FROM users WHERE id = :u AND tenant_id = :t"), {"u": user_id, "t": tenant_id})
+        assert role == expected_role
+        roles = (
+            (
+                await db.execute(
+                    sqlalchemy.text(
+                        "SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = :u AND r.tenant_id = :t"
+                    ),
+                    {"u": user_id, "t": tenant_id},
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert roles == [expected_role]
+
     async def test_an_id_token_signed_by_another_key_is_refused(self, app_client, db, oidc) -> None:  # noqa: ANN001
         """The OIDC negative control.
 
@@ -770,3 +838,74 @@ class TestOidcCompletesASignIn:
             f"an id_token signed by a key outside the provider's published JWKS was accepted ({callback.status_code})"
         )
         assert "access_token=" not in str(callback.headers.get("location", ""))
+
+
+class TestSsoOperatorConfiguration:
+    async def test_operator_cli_is_idempotent_and_scoped_to_an_existing_admin(self, db) -> None:  # noqa: ANN001
+        import asyncio
+        import sys
+
+        import sqlalchemy
+        from app.core.rbac_catalog import seed_tenant_catalog, sync_user_catalog_role
+        from app.scripts.bootstrap_admin import _ensure_tenant
+
+        await db.rollback()
+        tenant_id = (await _ensure_tenant(db)).id
+        user_id = uuid.uuid4()
+        email = f"operator-{user_id.hex}@example.com"
+        await db.execute(sqlalchemy.text("SELECT set_config('app.current_tenant_id', :t, FALSE)"), {"t": str(tenant_id)})
+        await db.execute(
+            sqlalchemy.text(
+                "INSERT INTO users (id, tenant_id, email, username, role, is_active, hashed_password) "
+                "VALUES (:u, :t, :e, :e, 'admin', TRUE, '!fixture-no-password')"
+            ),
+            {"u": user_id, "t": tenant_id, "e": email},
+        )
+        await seed_tenant_catalog(db, tenant_id)
+        await sync_user_catalog_role(db, tenant_id=tenant_id, user_id=user_id, role_name="admin")
+        await db.commit()
+        config = {
+            "provider": "oidc",
+            "issuer": f"https://idp-{user_id.hex}.example.com",
+            "display_name": "Managed OIDC",
+            "enabled": True,
+            "default_role": "viewer",
+            "allowed_email_domains": "example.com",
+            "group_role_mapping": {},
+            "jit_provisioning": True,
+            "group_role_mode": "first_login_only",
+            "login_label": "Continue with SSO",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            path.write_text(json.dumps(config))
+            command = [sys.executable, "-m", "app.scripts.configure_sso", "--config", str(path), "--admin-email", email]
+            first = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=30)
+            assert first.returncode == 0, first.stderr
+            assert first.stdout.strip().endswith("SSO connection configured")
+            second = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=30)
+            assert second.returncode == 0, second.stderr
+            assert second.stdout.strip().endswith("SSO connection already matches approved configuration")
+            config["default_role"] = "admin"
+            path.write_text(json.dumps(config))
+            refused = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=30)
+            assert refused.returncode != 0
+            config["default_role"] = "viewer"
+            config["tenant_id"] = str(uuid.uuid4())
+            path.write_text(json.dumps(config))
+            refused = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=30)
+            assert refused.returncode != 0
+        await db.rollback()
+        await db.execute(sqlalchemy.text("SELECT set_config('app.current_tenant_id', :t, FALSE)"), {"t": str(tenant_id)})
+        rows = (
+            (
+                await db.execute(
+                    sqlalchemy.text("SELECT tenant_id, default_role FROM aisoc_sso_connections WHERE issuer = :i"), {"i": config["issuer"]}
+                )
+            )
+            .mappings()
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0]["tenant_id"] == tenant_id
+        assert rows[0]["default_role"] == "viewer"
