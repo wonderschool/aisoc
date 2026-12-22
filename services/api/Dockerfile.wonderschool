@@ -4,4 +4,3 @@ LABEL org.opencontainers.image.source="https://github.com/wonderschool/aisoc" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 COPY app/auth/sso_provisioning.py /app/app/auth/sso_provisioning.py
 COPY app/scripts/configure_sso.py /app/app/scripts/configure_sso.py
-

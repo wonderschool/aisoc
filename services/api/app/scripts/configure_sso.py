@@ -1,7 +1,7 @@
 """Reconcile an operator-owned OIDC connection after administrator bootstrap.
 
 Uses the runtime database role and an explicit existing administrator to select
-the tenant. It never obtains a user session or accepts a tenant from the file.
+the bootstrap tenant. It never obtains a user session or accepts a tenant from the file.
 """
 
 from __future__ import annotations
