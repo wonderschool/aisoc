@@ -1,0 +1,208 @@
+name: Console visuals (screenshots + hero)
+
+# The README embeds six console tiles plus the hero gif / walkthrough video.
+# A SOC console with no screenshot loses a visitor in ten seconds, and the
+# README is the most-viewed page the project has.
+#
+# What this workflow can refresh HONESTLY, and what it must not touch
+# (issue #2172, defect 3): `pnpm aisoc:demo --screenshots` boots the seeded
+# demo stack with the `visuals` compose profile and drives
+# apps/web/e2e/screenshots/readme-visuals.spec.ts — the recorder that writes
+# the exact names README.md embeds — for the four captures that stack can
+# produce truthfully: alerts-queue, soc-operations, ai-triage-verdict (all
+# seeded-console surfaces, labelled as such in the provenance table) and
+# threat-intel-kev (real even here: the profile's threat-intel service pulls
+# the live CISA KEV catalogue). The other two embeds — entity-risk-queue and
+# attack-graph — need the real pipeline feeding fusion's in-stream scoring
+# and the ingest graph writer; on this stack they would render honest-but-
+# empty panels, so they are captured by hand against a full-profile stack
+# and recorded in apps/web/public/screenshots/README.md.
+#
+# This workflow runs the capturable subset on a clock and opens a PR with
+# whatever changed, so the visuals track the product instead of rotting. It
+# never pushes straight to main: a screenshot is a marketing surface and
+# deserves a human look — and the reviewer updates the provenance table rows
+# for whatever the PR replaces.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'What to capture'
+        type: choice
+        default: screenshots
+        options: [screenshots, record, both]
+      open_pr:
+        description: 'Open a PR with the refreshed assets'
+        type: boolean
+        default: true
+  # Monthly, so the console tiles cannot silently drift a whole release behind
+  # the product they are advertising.
+  schedule:
+    - cron: '0 4 1 * *'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: console-visuals
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    name: Capture console visuals
+    runs-on: ubuntu-latest
+    # Measured on the 2026-12-02 runs: the seeded demo boot + capture leg was
+    # ~150s and the record leg ~110s on a cold runner. The visuals profile
+    # adds the threatintel (1.4 GB) and qdrant (245 MB) pulls plus a live KEV
+    # poll wait (≤2 min) on top of that. The alternative — booting the full
+    # pipeline profile so every capture is real — measures 6.5–8.5 min for
+    # the default-profile boot alone on compose-smoke's runners, before the
+    # full-profile stores, the model pull and pipeline convergence, which is
+    # why the two pipeline-dependent captures are hand-made instead (see the
+    # header). 45 minutes is generous headroom, not a budget.
+    timeout-minutes: 45
+    env:
+      MODE: ${{ github.event.inputs.mode || 'screenshots' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install ffmpeg
+        if: env.MODE != 'screenshots'
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+
+      - name: Record what the assets look like before the run
+        id: before
+        run: |
+          set -euo pipefail
+          mkdir -p apps/web/public/screenshots apps/web/public/demo
+          find apps/web/public/screenshots apps/web/public/demo -type f \
+            | sort | xargs -r sha256sum > "$RUNNER_TEMP/before.txt" || true
+          cat "$RUNNER_TEMP/before.txt"
+
+      - name: Capture screenshots
+        if: env.MODE == 'screenshots' || env.MODE == 'both'
+        run: pnpm aisoc:demo --screenshots --no-open
+
+      - name: Record screencast + hero.gif
+        if: env.MODE == 'record' || env.MODE == 'both'
+        run: pnpm aisoc:demo --record --no-open
+
+      # Diagnostics before teardown — a failed capture is almost always a
+      # stack that never converged, and the compose logs say why. The -f and
+      # --profile must name what aisoc:demo actually booted: a bare
+      # `docker compose` here resolves the repo-root compose file, a
+      # different project entirely, and both steps silently no-op.
+      - name: Dump stack logs on failure
+        if: failure()
+        run: >-
+          docker compose -f infra/compose/docker-compose.demo.yml
+          --profile visuals logs --tail 120 || true
+
+      - name: Tear down the stack
+        if: always()
+        run: >-
+          docker compose -f infra/compose/docker-compose.demo.yml
+          --profile visuals down -v || true
+
+      - name: Upload captured assets
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: console-visuals-${{ github.run_id }}
+          path: |
+            apps/web/public/screenshots/
+            apps/web/public/demo/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Did anything change?
+        id: diff
+        run: |
+          set -euo pipefail
+          # git status --porcelain, not git diff --quiet: a freshly captured
+          # asset under a new filename is an untracked file, which git diff
+          # ignores — the exact blindness that made every run report
+          # "byte-identical" regardless of what was captured (issue #2172,
+          # defect 1).
+          CHANGES="$(git status --porcelain -- apps/web/public/screenshots apps/web/public/demo)"
+          if [ -z "$CHANGES" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=visuals::Captured assets are byte-identical to what is committed — nothing to open a PR for."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "$CHANGES"
+          fi
+
+      - name: Open a PR with the refreshed assets
+        if: steps.diff.outputs.changed == 'true' && github.event.inputs.open_pr != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/console-visuals-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add apps/web/public/screenshots apps/web/public/demo
+
+          cat > "$RUNNER_TEMP/commit.txt" <<MSG
+          chore(visuals): refresh console screenshots from the seeded demo stack
+
+          Captured by .github/workflows/console-visuals.yml (mode: ${MODE})
+          against a freshly booted demo stack (visuals profile: the
+          threat-intel capture shows the live CISA KEV catalogue; the other
+          surfaces show the seeded dataset).
+
+          Review the images before merging - this is a marketing surface.
+          MSG
+          sed -i 's/^          //' "$RUNNER_TEMP/commit.txt"
+          git commit -F "$RUNNER_TEMP/commit.txt"
+          git push origin "$BRANCH"
+
+          cat > "$RUNNER_TEMP/body.md" <<MSG
+          Automated capture from the seeded demo stack (mode: \`${MODE}\`).
+
+          These are images the README embeds above the fold. Before merging:
+
+          - **Eyeball every changed image.** A broken or empty-state capture
+            is worse than what it replaces.
+          - **Update the provenance table** in
+            \`apps/web/public/screenshots/README.md\` (and
+            \`apps/web/public/demo/README.md\` for recordings) for each
+            replaced asset: these captures come from the **seeded demo
+            stack** — except threat-intel-kev, whose rows are the live CISA
+            KEV catalogue served by the \`visuals\`-profile threat-intel
+            service — and the table must say what each image now shows.
+          - entity-risk-queue.png and attack-graph.png are deliberately
+            absent: the demo stack cannot produce them honestly, so they are
+            captured by hand against a full-profile stack (see the
+            provenance README).
+
+          Generated by \`.github/workflows/console-visuals.yml\`, run
+          \`${GITHUB_RUN_ID}\`.
+          MSG
+          sed -i 's/^          //' "$RUNNER_TEMP/body.md"
+
+          gh pr create \
+            --base "${GITHUB_REF_NAME}" \
+            --head "$BRANCH" \
+            --title "chore(visuals): refresh console screenshots" \
+            --body-file "$RUNNER_TEMP/body.md"
